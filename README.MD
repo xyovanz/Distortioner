@@ -36,7 +36,7 @@ Fork of the original Distortioner with per-user `/intensity`, optional `/ramp`, 
 - `/start` alerts and unban requests have buttons: 🚫 Spam / NSFW / Other, ✅ Unban, 👤 Info
 
 Banned users get the "you are banned" reply (with the reason) at most once per hour. Every ban, unban, reason change and unban request is kept in the `ban_log` table. Per-user stats only cover requests made after this version is deployed: older rows store just the chat.
-- `/update [branch]` — pull git, rebuild image, recreate container (default branch: `wip`, override with `DISTORTIONER_UPDATE_BRANCH`)
+- `/update` — request a rebuild and restart from the branch configured on the host (admin DM only)
 
 ## Docker support
 Fill out `distortioner.env`, then build and run locally:
@@ -65,34 +65,49 @@ sudo docker run -d --restart unless-stopped \
    ghcr.io/xyovanz/distortioner:latest
 ```
 
-### `/update` from inside Docker
-The bot must see the git checkout, Docker CLI, and the daemon socket. **First time**, run `./update.sh` on the **host** from the repo (so mounts get set up), or recreate manually.
+### Keep `/update` without exposing Docker to the bot
 
-`/update` cannot `docker stop` its own container (the daemon waits for the script, then SIGKILL leaves the box stopped). After building the image it starts a short-lived `distortioner-updater` helper to recreate.
+In the admin's private chat, `/update` queues a request for a systemd timer
+on the Docker host. The bot does not choose the deployed Git ref or run shell
+commands. `/update master` also works when the host's configured branch is
+`master`. The host builds while the old container is live, then starts the
+replacement and falls back to the previous container if startup fails.
 
-```Bash
-REPO=/path/to/Distortioner   # host path to this git checkout
-DATA=/path/to/database/directory  # host path — same as DISTORTIONER_DATA_DIR
+**One-time migration for an existing install** (run on the Docker host):
 
-sudo docker run -d --restart unless-stopped \
-   --name distortioner \
-   --env-file "$REPO/distortioner.env" \
-   -e DISTORTIONER_UPDATE_SCRIPT="$REPO/update.sh" \
-   -v "$DATA:/app/data" \
-   -v /var/run/docker.sock:/var/run/docker.sock \
-   -v "$REPO:$REPO" \
-   -w /app \
-   distortioner:local
+1. Put the trusted checkout at `/opt/Distortioner` and pull the new code there.
+   Keep the checkout, its parent and the env files host-owned and unwritable by
+   the bot. If the checkout lives elsewhere, use that path in both
+   `WorkingDirectory` and `ExecStart` in the systemd service.
+2. In the host-only `distortioner.env` set your existing bot token/admin ID,
+   `DISTORTIONER_DATA_DIR=/absolute/path/to/existing/data`, and optionally
+   `DISTORTIONER_UPDATE_BRANCH=master`. Keep the same data path, back it up
+   first, and make it writable by UID/GID 10001 (including SQLite's companion
+   files; use ownership or an ACL). Verify UID 10001 can write to the dedicated
+   request directory as well. The host requires Docker, Git, curl and flock;
+   for a private repo configure a host Git deploy key. Never put that key in
+   the container.
+3. The following commands create the request bind mount, install the timer,
+   and recreate the bot once with the new mounts:
+
+```bash
+sudo install -d -m 0700 -o 10001 -g 10001 /var/lib/distortioner-update/request
+sudo install -m 0644 deploy/distortioner-update.service deploy/distortioner-update.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo ./update.sh
+sudo systemctl enable --now distortioner-update.timer
 ```
 
-Set in `distortioner.env`:
-- `DISTORTIONER_UPDATE_BRANCH=master`
-- `DISTORTIONER_IMAGE=distortioner:local`
-- `DISTORTIONER_CONTAINER_NAME=distortioner`
-- `DISTORTIONER_DATA_DIR=/path/to/database/directory` — **host** path (left side of `-v`), not `/app/data` unless that folder exists on the host
-- `GITHUB_TOKEN=` (if `origin` is private HTTPS)
+4. Run `/status`, then `/update` in the admin DM. On an unchanged branch the
+   expected reply is “up to date”. Inspect `journalctl -u distortioner-update`
+   for host-side errors. The replacement should have only the data and request
+   mounts, not the checkout or Docker socket.
 
-Manual update: `./update.sh` or `./update.sh master` from the repo on the host.
+Manual updates still work with `sudo ./update.sh`; the optional branch
+argument is reserved for the host operator. To disable Telegram updates,
+disable the timer and remove the request mount and
+`DISTORTIONER_UPDATE_REQUEST_DIR` from the container. For the manual Docker
+examples above, the data directory must also be writable by UID/GID 10001.
 
 ## What gets collected
 The bot can see all group messages when privacy mode is off (needed for `/distort`). Only chat IDs and media types are stored for stats — not message text.

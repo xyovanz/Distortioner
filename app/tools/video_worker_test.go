@@ -70,3 +70,40 @@ func TestSubmitRejectsAtQueueLimitWithoutHanging(t *testing.T) {
 		t.Fatalf("queue len=%d want %d", got, queue.MaxQueueLen+1)
 	}
 }
+
+func TestShutdownDrainsAndRejectsNewJobs(t *testing.T) {
+	worker := NewVideoWorker(1, nil)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	second := make(chan struct{})
+	_, err := worker.Submit(1, func() { close(started); <-release })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("worker never started job")
+	}
+	if _, err := worker.Submit(1, func() { close(second) }); err != nil {
+		t.Fatal(err)
+	}
+	done := worker.Shutdown()
+	if _, err := worker.Submit(1, func() {}); err != ErrWorkerStopped {
+		t.Fatalf("post-shutdown submit: %v", err)
+	}
+	if worker.Shutdown() != done {
+		t.Fatal("shutdown is not idempotent")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("worker never completed")
+	}
+	select {
+	case <-second:
+	default:
+		t.Fatal("queued job was dropped")
+	}
+}

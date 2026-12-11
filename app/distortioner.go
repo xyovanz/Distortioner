@@ -4,13 +4,10 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -27,13 +24,11 @@ const (
 	MaxSizeMb = 20_000_000
 )
 
-var safeBranchRe = regexp.MustCompile(`^[a-zA-Z0-9._/\-]+$`)
-
 type DistorterBot struct {
 	adminID     int64
 	rl          *tools.RateLimiter
 	logger      *zap.SugaredLogger
-	graceWg     *sync.WaitGroup
+	lifecycle   *shutdownGate
 	videoWorker *tools.VideoWorker
 	codec       string
 	db          *stats.DistortionerDB
@@ -422,86 +417,39 @@ func (d DistorterBot) handleStatus(c tb.Context) error {
 	))
 }
 
-func findUpdateScript() string {
-	candidates := []string{
-		os.Getenv("DISTORTIONER_UPDATE_SCRIPT"),
-		"update.sh",
-		"/src/update.sh",
-		"/repo/update.sh",
+func queueUpdateRequest(dir string) error {
+	f, err := os.OpenFile(filepath.Join(dir, "requested"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
-	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, filepath.Join(wd, "update.sh"))
-	}
-	for _, c := range candidates {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			continue
-		}
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c
-		}
-	}
-	return ""
+	return f.Close()
 }
 
 func (d DistorterBot) handleUpdate(c tb.Context) error {
 	m := c.Message()
-	if m == nil || m.Sender == nil || m.Sender.ID != d.adminID {
+	if m == nil || m.Sender == nil || m.Sender.ID != d.adminID || m.Chat == nil || m.Chat.Type != tb.ChatPrivate {
 		return nil
 	}
-	branch := strings.TrimSpace(m.Payload)
-	if branch == "" {
-		branch = os.Getenv("DISTORTIONER_UPDATE_BRANCH")
+	dir := strings.TrimSpace(os.Getenv("DISTORTIONER_UPDATE_REQUEST_DIR"))
+	if dir == "" {
+		return c.Reply("The host updater is not configured. See the installation instructions for /update.")
 	}
+	branch := strings.TrimSpace(os.Getenv("DISTORTIONER_UPDATE_BRANCH"))
 	if branch == "" {
 		branch = "master"
 	}
-	if !safeBranchRe.MatchString(branch) {
-		return c.Reply("Invalid branch name.")
+	if requested := strings.TrimSpace(m.Payload); requested != "" && requested != branch {
+		return c.Reply(fmt.Sprintf("This installation only updates from %s. Use /update.", branch))
 	}
-
-	script := findUpdateScript()
-	if script == "" {
-		return c.Reply("update.sh not found inside the container. Recreate with the repo mounted, e.g. -v /path/to/Distortioner:/path/to/Distortioner -w /path/to/Distortioner, and set DISTORTIONER_UPDATE_SCRIPT to that update.sh path. Or run ./update.sh on the host once.")
+	err := queueUpdateRequest(dir)
+	if os.IsExist(err) {
+		return c.Reply("An update is already queued or running.")
 	}
-
-	logPath := os.Getenv("DISTORTIONER_UPDATE_LOG")
-	if logPath == "" {
-		logPath = filepath.Join("data", "update.log")
-	}
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		d.logger.Error(err)
-		return c.Reply("Could not create update log directory.")
-	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		d.logger.Error(err)
-		return c.Reply("Could not open update log.")
+		d.logger.Errorw("queue update request failed", "err", err)
+		return c.Reply("Could not queue the update. Check the host updater.")
 	}
-
-	cmd := exec.Command("bash", script, branch)
-	cmd.Dir = filepath.Dir(script)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.Env = append(os.Environ(),
-		"UPDATE_NOTIFY_CHAT_ID="+strconv.FormatInt(m.Chat.ID, 10),
-		"UPDATE_BRANCH="+branch,
-	)
-	if token := os.Getenv("DISTORTIONER_BOT_TOKEN"); token != "" {
-		cmd.Env = append(cmd.Env, "DISTORTIONER_BOT_TOKEN="+token)
-	}
-
-	if err := cmd.Start(); err != nil {
-		logFile.Close()
-		d.logger.Error(err)
-		return c.Reply("Failed to start update: " + err.Error())
-	}
-	go func() {
-		_ = cmd.Wait()
-		_ = logFile.Close()
-	}()
-
-	return c.Reply(fmt.Sprintf("Checking origin/%s for updates…\nScript: %s\nLog: %s", branch, script, logPath))
+	return c.Reply(fmt.Sprintf("Update from %s queued. The host will report the result here.", branch))
 }
 
 func (d DistorterBot) handleStatRequest(c tb.Context, db *stats.DistortionerDB, period stats.Period) error {
@@ -575,6 +523,11 @@ func recordsStat(m *tb.Message) (record, isCommand bool) {
 }
 
 func main() {
+	if readyPath := os.Getenv("DISTORTIONER_READY_FILE"); readyPath != "" {
+		if err := os.Remove(readyPath); err != nil && !os.IsNotExist(err) {
+			log.Fatal(err)
+		}
+	}
 	lg, err := zap.NewProduction()
 	if err != nil {
 		log.Fatal(err)
@@ -620,7 +573,7 @@ func main() {
 		adminID:     adminID,
 		rl:          tools.NewRateLimiter(),
 		logger:      logger,
-		graceWg:     &sync.WaitGroup{},
+		lifecycle:   &shutdownGate{},
 		videoWorker: tools.NewVideoWorker(3, priorityChats),
 		codec:       codec,
 		db:          db,
@@ -726,16 +679,51 @@ func main() {
 	b.Handle(tb.OnVideoNote, d.ApplyShutdownMiddleware(d.withSettings(d.handleVideoNoteDistortion)))
 	b.Handle(tb.OnText, d.ApplyShutdownMiddleware(d.withSettings(d.handleTextDistortion)))
 
+	poller := &managedPoller{
+		Poller:      b.Poller,
+		started:     make(chan struct{}),
+		closeIntake: make(chan struct{}),
+	}
+	b.Poller = poller
+	signChan := make(chan os.Signal, 1)
+	signal.Notify(signChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signChan)
+
+	go b.Start()
+	<-poller.started
+	if readyPath := os.Getenv("DISTORTIONER_READY_FILE"); readyPath != "" {
+		if err := os.WriteFile(readyPath, nil, 0o600); err != nil {
+			logger.Fatalw("create readiness file", "err", err)
+		}
+		defer os.Remove(readyPath)
+	}
+
+	sig := <-signChan
+	logger.Info("shutdown: ", zap.String("signal", sig.String()))
+	d.lifecycle.stop()
+	close(poller.closeIntake)
+
+	// Keep the API client live while already accepted jobs finish sending media.
+	// telebot.Stop also shuts down outgoing requests, so call it only afterwards.
+	drained := make(chan struct{})
 	go func() {
-		signChan := make(chan os.Signal, 1)
-		signal.Notify(signChan, os.Interrupt, syscall.SIGTERM)
-		sig := <-signChan
-
-		logger.Info("shutdown: ", zap.String("signal", sig.String()))
-		d.videoWorker.Shutdown()
-		d.graceWg.Wait()
-		b.Stop()
+		d.lifecycle.wait()
+		<-d.videoWorker.Shutdown()
+		close(drained)
 	}()
-
-	b.Start()
+	select {
+	case <-drained:
+	case <-time.After(25 * time.Second):
+		logger.Warn("shutdown timed out while draining media jobs")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		b.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(7 * time.Second):
+		logger.Warn("shutdown timed out stopping Telegram polling")
+	}
 }

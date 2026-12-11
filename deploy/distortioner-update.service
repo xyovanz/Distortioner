@@ -1,0 +1,10 @@
+[Unit]
+Description=Process Distortioner update requests on the Docker host
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/Distortioner
+ExecStart=/opt/Distortioner/update.sh --requested
+TimeoutStartSec=15min
