@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a queued Distortioner update
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
